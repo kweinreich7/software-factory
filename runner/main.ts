@@ -31,7 +31,9 @@ export type Config = {
   /** Verbesserungs-Lauf automatisch alle X Tage (zusätzlich zu `factory-improve`). Standard: aus */
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
-  preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  preview?: { host: string; domain?: string; password: string; max?: number; memory?: string;
+    /** Fester Port je Projekt, z. B. { "besitzer/repo": 4001 }. Andere Projekte bekommen ihn nie. */
+    ports?: Record<string, number> };
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -474,7 +476,6 @@ const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mi
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
-const previewNoticePosted = new Set<string>();
 
 type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
 
@@ -491,6 +492,27 @@ async function listPreviews(): Promise<Preview[]> {
 
 export const previewLink = (cfg: Config, slot: number) =>
   cfg.preview?.domain ? `https://${cfg.preview.domain}:${PREVIEW_PORT(slot)}` : `http://${cfg.preview?.host}:${PREVIEW_PORT(slot)}`;
+
+/** Fester Platz des Projekts, falls frei; sonst der erste freie Platz, der keinem Projekt fest gehört. */
+export function previewSlot(cfg: Config, repo: string, used: Set<number>): number | undefined {
+  const ports = cfg.preview?.ports ?? {};
+  const own = ports[repo] === undefined ? undefined : ports[repo] - PREVIEW_PORT(0);
+  if (own !== undefined && !used.has(own)) return own;
+  const reserved = new Set(Object.values(ports).map((port) => port - PREVIEW_PORT(0)));
+  return Array.from({ length: cfg.preview?.max ?? 1 }, (_, i) => i + 1).find((s) => !used.has(s) && !reserved.has(s));
+}
+
+/** Vorschau, die umziehen muss: Sie belegt den Port eines anderen Projekts, oder der eigene feste Port ist frei. */
+export function misplacedPreview<P extends { repo: string; slot: number }>(cfg: Config, repo: string, all: P[]): P | undefined {
+  const ports = cfg.preview?.ports ?? {};
+  const mine = all.filter((p) => p.repo === repo);
+  const foreign = mine.find((p) => Object.entries(ports).some(([r, port]) => r !== repo && port === PREVIEW_PORT(p.slot)));
+  if (foreign) return foreign;
+  return ports[repo] !== undefined && !all.some((p) => PREVIEW_PORT(p.slot) === ports[repo]) ? mine[0] : undefined;
+}
+
+/** Trägt den aktuellen Link in den Vorschau-Kommentar ein. Nur die Link-Zeile ändert sich, Ergänzungen von Hand bleiben. */
+export const updatePreviewNotice = (body: string, link: string) => body.replace(/^https?:\/\/\S+$/m, () => link);
 
 export function caddyConfig(cfg: Config, slots: number[], hash: string): string {
   const domain = cfg.preview?.domain;
@@ -523,8 +545,9 @@ const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", 
 /** Startet/aktualisiert Vorschauen für offene Factory-PRs und räumt alte weg. */
 async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   if (!cfg.preview) return;
-  const max = cfg.preview.max ?? 1;
-  let previews = (await listPreviews()).filter((p) => p.repo === repo);
+  const before = await listPreviews();
+  let previews = before.filter((p) => p.repo === repo);
+  const moving = misplacedPreview(cfg, repo, before); // höchstens ein Umzug je Durchlauf, unten gleich neu gestartet
   const wanted = new Map<number, { url: string; number: number; sha: string }>();
   for (const issue of issues.filter((i) => stageOf(i) === "review")) {
     const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "open", "--json", "number,url,headRefOid"]))[0];
@@ -535,10 +558,10 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
   for (const p of previews) {
     const w = wanted.get(p.issue);
-    if (!w || w.sha !== p.sha || !p.running) {
+    if (!w || w.sha !== p.sha || !p.running || p === moving) {
       await docker(["rm", "-f", p.name]).catch(() => {});
       rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
-      log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
+      log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : !p.running ? "abgestürzt" : "Umzug auf anderen Port" });
       changed = true;
     }
   }
@@ -548,7 +571,7 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
-    const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
+    const slot = previewSlot(cfg, repo, usedSlots);
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
     const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
@@ -575,15 +598,20 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     const link = previewLink(cfg, slot);
     log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
 
-    const key = `${repo}#${pr.number}`;
-    if (!previewNoticePosted.has(key)) {
-      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as Comment[];
-      if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
+    // Ein Neustart kann einen anderen Platz und damit einen anderen Port bekommen: vorhandenen Kommentar mitziehen.
+    // Scheitert das, läuft die Vorschau trotzdem weiter (sonst würde Caddy unten nicht mehr eingerichtet).
+    try {
+      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as (Comment & { url: string })[];
+      const notice = comments.filter((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`)).pop();
+      if (!notice) {
         await gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
           `${MARK}preview -->\n### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._`);
+      } else {
+        const body = updatePreviewNotice(notice.body, link);
+        const id = notice.url.match(/issuecomment-(\d+)$/)?.[1];
+        if (body !== notice.body && id) await gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${id}`, "--silent", "-F", "body=@-"], body);
       }
-      previewNoticePosted.add(key);
-    }
+    } catch (e) { log("preview:notice-error", { repo, issue: issueNr, error: String(e) }); }
   }
   if (changed) await writeCaddy(cfg, await listPreviews());
 }
