@@ -474,7 +474,6 @@ const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mi
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
 let caddyHash: string | null = null;
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
-const previewNoticePosted = new Set<string>();
 
 type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
 
@@ -491,6 +490,9 @@ async function listPreviews(): Promise<Preview[]> {
 
 export const previewLink = (cfg: Config, slot: number) =>
   cfg.preview?.domain ? `https://${cfg.preview.domain}:${PREVIEW_PORT(slot)}` : `http://${cfg.preview?.host}:${PREVIEW_PORT(slot)}`;
+
+/** Trägt den aktuellen Link in den Vorschau-Kommentar ein. Nur die Link-Zeile ändert sich, Ergänzungen von Hand bleiben. */
+export const updatePreviewNotice = (body: string, link: string) => body.replace(/^https?:\/\/\S+$/m, () => link);
 
 export function caddyConfig(cfg: Config, slots: number[], hash: string): string {
   const domain = cfg.preview?.domain;
@@ -575,15 +577,20 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     const link = previewLink(cfg, slot);
     log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
 
-    const key = `${repo}#${pr.number}`;
-    if (!previewNoticePosted.has(key)) {
-      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as Comment[];
-      if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
+    // Ein Neustart kann einen anderen Platz und damit einen anderen Port bekommen: vorhandenen Kommentar mitziehen.
+    // Scheitert das, läuft die Vorschau trotzdem weiter (sonst würde Caddy unten nicht mehr eingerichtet).
+    try {
+      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as (Comment & { url: string })[];
+      const notice = comments.filter((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`)).pop();
+      if (!notice) {
         await gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
           `${MARK}preview -->\n### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._`);
+      } else {
+        const body = updatePreviewNotice(notice.body, link);
+        const id = notice.url.match(/issuecomment-(\d+)$/)?.[1];
+        if (body !== notice.body && id) await gh(["api", "-X", "PATCH", `repos/${repo}/issues/comments/${id}`, "--silent", "-F", "body=@-"], body);
       }
-      previewNoticePosted.add(key);
-    }
+    } catch (e) { log("preview:notice-error", { repo, issue: issueNr, error: String(e) }); }
   }
   if (changed) await writeCaddy(cfg, await listPreviews());
 }

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  reworksSinceApproval, setFactoryLogin, updatePreviewNotice, writeJobFile, type Config,
 } from "./main.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
@@ -227,4 +227,14 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+// ---------- Vorschau-Kommentar ----------
+
+test("updatePreviewNotice ersetzt nur den Link und behält Ergänzungen", () => {
+  const body = "<!-- software-factory:preview -->\n### Vorschau\n\nhttps://v.example.com:4001\n\nLogin: factory\n\nSiehe auch https://example.com/doku";
+  const neu = updatePreviewNotice(body, "https://v.example.com:4002");
+  assert.equal(neu, body.replace(":4001", ":4002"));
+  assert.equal(updatePreviewNotice(neu, "https://v.example.com:4002"), neu);
+  assert.match(updatePreviewNotice("x\nhttp://1.2.3.4:4001\ny", "http://1.2.3.4:4003"), /^x\nhttp:\/\/1\.2\.3\.4:4003\ny$/);
 });
