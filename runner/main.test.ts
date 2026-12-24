@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, misplacedPreview, previewSlot, readJobFile, redact,
   reworksSinceApproval, setFactoryLogin, updatePreviewNotice, writeJobFile, type Config,
 } from "./main.ts";
 
@@ -230,6 +230,26 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
 });
 
 // ---------- Vorschau-Kommentar ----------
+
+test("Vorschau-Ports: jedes Projekt behält seinen festen Port", () => {
+  const c = cfg({ preview: { host: "h", password: "x", max: 3, ports: { "k/ops": 4001, "k/doc": 4002 } } });
+  assert.equal(previewSlot(c, "k/doc", new Set()), 2, "auch wenn 4001 frei ist");
+  assert.equal(previewSlot(c, "k/ops", new Set([2])), 1);
+  assert.equal(previewSlot(c, "k/doc", new Set([2])), 3, "zweiter PR weicht aus, nicht auf 4001");
+  assert.equal(previewSlot(c, "k/doc", new Set([2, 3])), undefined);
+  assert.equal(previewSlot(c, "k/neu", new Set()), 3, "Projekt ohne festen Port");
+  assert.equal(previewSlot(cfg({ preview: { host: "h", password: "x", max: 3 } }), "k/doc", new Set([1])), 2, "ohne ports wie bisher");
+});
+
+test("misplacedPreview findet Vorschauen auf falschem Port", () => {
+  const c = cfg({ preview: { host: "h", password: "x", max: 3, ports: { "k/ops": 4001, "k/doc": 4002 } } });
+  const doc1 = { repo: "k/doc", slot: 1 }, doc2 = { repo: "k/doc", slot: 2 }, doc3 = { repo: "k/doc", slot: 3 };
+  assert.equal(misplacedPreview(c, "k/doc", [doc1, doc2]), doc1, "belegt den Port von ops");
+  assert.equal(misplacedPreview(c, "k/doc", [doc2, doc3]), undefined, "zweiter PR darf auf 4003 bleiben");
+  assert.equal(misplacedPreview(c, "k/doc", [doc3]), doc3, "eigener Port ist wieder frei");
+  assert.equal(misplacedPreview(c, "k/doc", [doc3, { repo: "k/ops", slot: 2 }]), undefined, "eigener Port noch belegt");
+  assert.equal(misplacedPreview(cfg({ preview: { host: "h", password: "x" } }), "k/doc", [doc3]), undefined);
+});
 
 test("updatePreviewNotice ersetzt nur den Link und behält Ergänzungen", () => {
   const body = "<!-- software-factory:preview -->\n### Vorschau\n\nhttps://v.example.com:4001\n\nLogin: factory\n\nSiehe auch https://example.com/doku";

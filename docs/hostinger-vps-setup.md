@@ -224,6 +224,8 @@ Im Pull Request findest du, was umgesetzt wurde, jedes Akzeptanzkriterium mit Er
 jq -r .preview.password /etc/software-factory/config.json
 ```
 
+Bei mehreren Projekten kannst du jedem einen festen Port geben: `"ports": { "besitzer/repo-a": 4001, "besitzer/repo-b": 4002 }` unter `preview`. Weitere Pull Requests desselben Projekts bekommen einen freien, nicht reservierten Port, solange er innerhalb von `preview.max` liegt (bei `max: 3` also 4003).
+
 Standardmäßig läuft eine Vorschau gleichzeitig (`preview.max`). Nach Merge oder Schließen des Pull Requests wird sie entfernt. Die Vorschau bekommt keine Zugangsdaten: Der Code der App kann weder auf GitHub noch auf Claude zugreifen.
 
 > Ohne Domain läuft die Vorschau über einfaches HTTP. Das Passwort hält Zufallsbesucher fern, wird aber unverschlüsselt übertragen. Richte deshalb am besten HTTPS ein (Schritt 6b) und zeig über die Vorschau keine echten Kundendaten.
